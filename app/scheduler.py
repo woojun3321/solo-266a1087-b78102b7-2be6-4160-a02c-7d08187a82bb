@@ -169,6 +169,115 @@ def _rounded_dict(values: dict[str, float]) -> dict[str, float | int]:
     return {key: _round(value) for key, value in sorted(values.items()) if abs(value) > EPS}
 
 
+def completed_shard_index(
+    request: ScheduleRequest,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Index successful writes that identify stripe, shard *and* write node.
+
+    Only these fully identified writes may cross a pending shard off the
+    repair list.  Failed batches and batch-id-only records never enter the
+    index.  The value records every node holding a confirmed write so the
+    scheduler can keep using the write node as a source.
+    """
+
+    stripe_ids = {stripe.stripe_id for stripe in request.stripes}
+    single_stripe = request.stripes[0].stripe_id if len(request.stripes) == 1 else None
+    index: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for batch in request.completed_batches:
+        if not batch.successful:
+            continue
+        for write in batch.writes:
+            stripe_id = write.get("stripe_id") or single_stripe
+            raw_shard_id = write.get("shard_id")
+            node_id = write.get("node_id")
+            if not stripe_id or stripe_id not in stripe_ids:
+                continue
+            if raw_shard_id is None or not node_id:
+                # A record without an explicit shard id or write node cannot
+                # identify a pending item, so it must not cross anything off.
+                continue
+
+            shard_id = str(raw_shard_id)
+            node_id = str(node_id)
+            keys = {(str(stripe_id), shard_id)}
+            # Integer pending ids are normalized to ``<stripe>-<index>``; accept
+            # a bare integer write id as the same fragment.
+            try:
+                keys.add((str(stripe_id), f"{stripe_id}-{int(shard_id)}"))
+            except (TypeError, ValueError):
+                pass
+
+            for key in keys:
+                entry = index.setdefault(
+                    key,
+                    {
+                        "stripe_id": str(stripe_id),
+                        "shard_id": shard_id,
+                        "node_id": node_id,
+                        "nodes": [],
+                        "batch_id": batch.batch_id,
+                    },
+                )
+                if node_id not in entry["nodes"]:
+                    entry["nodes"].append(node_id)
+                if entry.get("batch_id") is None:
+                    entry["batch_id"] = batch.batch_id
+
+    return index
+
+
+def split_remaining_tasks(
+    request: ScheduleRequest,
+    completed_index: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> tuple[list[tuple[Stripe, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Split stripe pending lists into remaining tasks and skipped repairs."""
+
+    if completed_index is None:
+        completed_index = completed_shard_index(request)
+
+    tasks: list[tuple[Stripe, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+
+    for stripe in request.stripes:
+        remaining = 0
+        for pending in stripe.pending:
+            done = completed_index.get((stripe.stripe_id, str(pending.shard_id)))
+            if done is None and pending.index is not None:
+                done = completed_index.get(
+                    (stripe.stripe_id, f"{stripe.stripe_id}-{pending.index}")
+                )
+            if done is not None:
+                nodes = list(done.get("nodes") or [done["node_id"]])
+                skipped.append(
+                    {
+                        "stripe_id": stripe.stripe_id,
+                        "shard_id": pending.shard_id,
+                        "node_id": done["node_id"],
+                        "node_ids": nodes,
+                        "target_node": done["node_id"],
+                        "write_nodes": nodes,
+                        "batch_id": done.get("batch_id"),
+                        "status": "completed",
+                        "reason": "ALREADY_COMPLETED",
+                        "reason_code": "ALREADY_COMPLETED",
+                        "message": (
+                            f"shard {pending.shard_id} of stripe {stripe.stripe_id} "
+                            f"was already written successfully to {done['node_id']}; "
+                            "skipping it on resume"
+                        ),
+                    }
+                )
+                continue
+
+            tasks.append((stripe, pending))
+            remaining += 1
+        counts[stripe.stripe_id] = remaining
+
+    return tasks, skipped, counts
+
+
 def initialize_state(
     request: ScheduleRequest,
 ) -> tuple[dict[str, list[ShardRef]], dict[str, float], int, list[str]]:
@@ -179,6 +288,11 @@ def initialize_state(
     capacity = {node_id: node.available_capacity for node_id, node in request.nodes.items()}
 
     max_sequence = 0
+    # Capacity is a resource of the write node, so the idempotency key is the
+    # full (stripe, shard, node) identity; duplicate success records, or a
+    # shard already present in the inventory, must not charge twice.
+    charged_writes: set[tuple[str, str, str]] = set()
+
     for batch in request.completed_batches:
         if batch.sequence is not None:
             max_sequence = max(max_sequence, batch.sequence)
@@ -214,14 +328,25 @@ def initialize_state(
                 warnings.append(f"completed batch write for stripe {stripe_id} skipped: missing node")
                 continue
 
-            shard_id = write.get("shard_id") or f"{stripe_id}-completed-{batch.batch_id}-{write_index}"
-            if any(ref.shard_id == shard_id for ref in pool[stripe_id]):
-                continue
-            pool[stripe_id].append(
-                ShardRef(shard_id=shard_id, node_id=node_id, written_by_batch=batch.batch_id)
-            )
+            explicit_shard_id = write.get("shard_id")
+            shard_id = explicit_shard_id or f"{stripe_id}-completed-{batch.batch_id}-{write_index}"
+
+            # Deduplicate source replicas by (shard, node): the write node must
+            # stay available as a source even when another replica of the same
+            # shard id is already in the pool.
+            if not any(
+                ref.shard_id == shard_id and ref.node_id == node_id
+                for ref in pool[stripe_id]
+            ):
+                pool[stripe_id].append(
+                    ShardRef(shard_id=shard_id, node_id=node_id, written_by_batch=batch.batch_id)
+                )
 
             if request.config.deduct_completed_capacity:
+                charge_key = (str(stripe_id), str(shard_id), str(node_id))
+                if charge_key in charged_writes:
+                    continue
+                charged_writes.add(charge_key)
                 size = write.get("size")
                 if size is None:
                     stripe = next(s for s in request.stripes if s.stripe_id == stripe_id)
@@ -269,6 +394,7 @@ def select_sources(
 
     selected: list[ShardRef] = []
     selected_nodes: set[str] = set()
+    selected_shard_ids: set[str] = set()
     states = 0
     last_reason: dict[str, Any] | None = None
 
@@ -287,6 +413,10 @@ def select_sources(
             candidate = candidates[index]
             if distinct_source_nodes and candidate.node_id in selected_nodes:
                 continue
+            # Replicas sharing a shard id are alternatives for the same
+            # fragment, never two distinct k sources.
+            if candidate.shard_id in selected_shard_ids:
+                continue
 
             amount = 0.0 if candidate.node_id == target_node else shard_size
             ok, reason = usage.check_transfer(
@@ -298,6 +428,7 @@ def select_sources(
 
             usage.add_transfer(candidate.node_id, target_node, amount)
             selected.append(candidate)
+            selected_shard_ids.add(candidate.shard_id)
             added_node = False
             if distinct_source_nodes:
                 added_node = candidate.node_id not in selected_nodes
@@ -307,6 +438,7 @@ def select_sources(
                 return True
 
             selected.pop()
+            selected_shard_ids.discard(candidate.shard_id)
             if distinct_source_nodes and added_node:
                 selected_nodes.discard(candidate.node_id)
             usage.remove_transfer(candidate.node_id, target_node, amount)
@@ -366,6 +498,8 @@ def infeasible_result(
         "batches": [],
         "batch_count": 0,
         "operation_count": 0,
+        "remaining_batch_count": 0,
+        "remaining_operation_count": 0,
         "blocking_stripe": blocker.get("stripe_id"),
         "blocked_stripe": blocker.get("stripe_id"),
         "first_blocking_stripe": blocker.get("stripe_id"),
@@ -387,23 +521,40 @@ def plan_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
     return build_plan(request)
 
 
+def _apply_skip_info(result: dict[str, Any], skipped: list[dict[str, Any]]) -> dict[str, Any]:
+    result["skipped_shards"] = skipped
+    result["skipped_shard_count"] = len(skipped)
+    # Descriptive aliases used by different clients.
+    result["already_completed_shards"] = skipped
+    result["completed_pending_shards"] = skipped
+    # On a resume request the freshly planned batches are exactly the remaining
+    # work; expose them under an explicit name as well.
+    result["remaining_batches"] = result.get("batches", [])
+    summary = result.get("summary")
+    if isinstance(summary, dict):
+        summary["skipped_shard_count"] = len(skipped)
+    return result
+
+
 def build_plan(request: ScheduleRequest) -> dict[str, Any]:
     pool, initial_capacity, next_sequence, warnings = initialize_state(request)
     network = NetworkIndex(request.links)
 
-    tasks: list[tuple[Stripe, Any]] = []
-    for stripe in request.stripes:
-        for pending in stripe.pending:
-            tasks.append((stripe, pending))
+    # Resume support: pending shards with a fully identified successful write
+    # in completed_batches are not scheduled again.
+    completed_index = completed_shard_index(request)
+    tasks, skipped, remaining_by_stripe = split_remaining_tasks(request, completed_index)
 
     if not tasks:
-        return {
+        result = {
             "feasible": True,
             "status": "ready",
             "plan_id": None,
             "batches": [],
             "batch_count": 0,
             "operation_count": 0,
+            "remaining_batch_count": 0,
+            "remaining_operation_count": 0,
             "blocking_stripe": None,
             "first_blocking_stripe": None,
             "blocker": None,
@@ -411,9 +562,13 @@ def build_plan(request: ScheduleRequest) -> dict[str, Any]:
             "reason_code": None,
             "blocking_reason": None,
             "warnings": warnings,
-            "warnings": warnings,
-            "summary": {"total_capacity_required": 0},
+            "summary": {
+                "total_capacity_required": 0,
+                "pending_shard_count": 0,
+                "remaining_shard_count": 0,
+            },
         }
+        return _apply_skip_info(result, skipped)
 
     # Incremental prefix search identifies the first stripe that cannot belong
     # to a feasible complete placement.
@@ -422,7 +577,7 @@ def build_plan(request: ScheduleRequest) -> dict[str, Any]:
     pool_after_prefix = _copy_pool(pool)
     task_offset = 0
     for stripe in request.stripes:
-        stripe_task_count = len(stripe.pending)
+        stripe_task_count = remaining_by_stripe.get(stripe.stripe_id, 0)
         prefix_end = task_offset + stripe_task_count
         if stripe_task_count == 0:
             continue
@@ -439,7 +594,10 @@ def build_plan(request: ScheduleRequest) -> dict[str, Any]:
                 "k": stripe.k,
                 "pending_shards": stripe_task_count,
             }
-            return infeasible_result(request, make_blocker(stripe, reason), pool=pool, warnings=warnings)
+            result = infeasible_result(
+                request, make_blocker(stripe, reason), pool=pool, warnings=warnings
+            )
+            return _apply_skip_info(result, skipped)
 
         prefix_tasks = tasks[:prefix_end]
         assignment, remaining_capacity, resulting_pool = search_sequential_placement(
@@ -458,7 +616,8 @@ def build_plan(request: ScheduleRequest) -> dict[str, Any]:
                 request,
                 network,
             )
-            return infeasible_result(request, blocker, pool=pool, warnings=warnings)
+            result = infeasible_result(request, blocker, pool=pool, warnings=warnings)
+            return _apply_skip_info(result, skipped)
 
         global_assignment = assignment
         capacity_after_prefix = remaining_capacity
@@ -479,21 +638,24 @@ def build_plan(request: ScheduleRequest) -> dict[str, Any]:
     if pack_error is not None:
         stripe = pack_error.get("_stripe_object")
         pack_error.pop("_stripe_object", None)
-        return infeasible_result(
+        result = infeasible_result(
             request, make_blocker(stripe, pack_error), pool=pool, warnings=warnings
         )
+        return _apply_skip_info(result, skipped)
 
     operation_count = sum(len(batch["operations"]) for batch in batches)
     total_capacity = sum(
         op["size"] for batch in batches for op in batch["operations"]
     )
-    return {
+    result = {
         "feasible": True,
         "status": "ready",
         "plan_id": None,
         "batches": batches,
         "batch_count": len(batches),
         "operation_count": operation_count,
+        "remaining_batch_count": len(batches),
+        "remaining_operation_count": operation_count,
         "blocking_stripe": None,
         "first_blocking_stripe": None,
         "blocker": None,
@@ -501,16 +663,18 @@ def build_plan(request: ScheduleRequest) -> dict[str, Any]:
         "reason_code": None,
         "blocking_reason": None,
         "warnings": warnings,
-        "warnings": warnings,
         "summary": {
             "stripe_count": len(request.stripes),
             "pending_shard_count": len(tasks),
+            "remaining_shard_count": len(tasks),
+            "submitted_pending_shard_count": len(tasks) + len(skipped),
             "batch_count": len(batches),
             "operation_count": operation_count,
             "total_capacity_required": _round(total_capacity),
             "source_fragments_per_repair": "k",
         },
     }
+    return _apply_skip_info(result, skipped)
 
 
 def _copy_pool(pool: dict[str, list[ShardRef]]) -> dict[str, list[ShardRef]]:
@@ -771,6 +935,7 @@ def pack_batches(
         batches.append(
             {
                 "batch_id": batch_id,
+                "id": batch_id,
                 "sequence": sequence,
                 "status": "pending",
                 "operation_ids": [op["operation_id"] for op in operations],

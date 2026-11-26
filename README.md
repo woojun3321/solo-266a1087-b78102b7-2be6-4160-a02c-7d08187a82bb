@@ -226,6 +226,19 @@ curl -sS -X POST \
 "deduct_completed_capacity": true
 ```
 
+### 中断后续排
+
+续排时可以继续提交**原始待修清单**和 `completed_batches`。当一条成功记录能够确定 `stripe_id`、`shard_id` 和写入节点（`target_node`/`node_id`）时：
+
+- 该待修分片会在新计划中自动跳过，不会被重排（响应中的 `skipped_shards` 给出跳过明细，`batches` 即剩余批次）；
+- 写入节点上的该片仍保留在分片池中，后续修复可以把该节点作为源；
+- 失败批次（`status: failed/error/...`）不会划掉任何待修项；
+- 只有批次号、没有可识别写入明细的记录（如 `"batch-001"` 或 `{"batch_id": "batch-001"}`）同样不会划掉待修项。
+
+`deduct_completed_capacity: true` 时，容量按 `(stripe_id, shard_id, node_id)` 三元组幂等扣除：同一成功写入即使在 `completed_batches` 中重复出现、或该片已经列在 `existing_shards` 存量清单里，也只扣一次。同一分片写到不同节点时分别占用各节点容量。关闭该开关时，`node_state.*.available_capacity` 原样沿用请求传入的剩余容量。
+
+`POST /api/schedule` 与 `POST /api/v1/plans` 使用同一套归一化和排程内核，因此剩余批次、操作和阻塞原因完全一致；`GET /api/v1/plans/{plan_id}` 中的 `shard_pool` 与 `node_state.available_capacity` 就是排程使用的初始分片池和容量依据。
+
 ## 兼容的别名字段
 
 服务支持常见命名差异，例如：

@@ -97,7 +97,15 @@ def normalize_schedule_request(payload: Any) -> ScheduleRequest:
         raise ScheduleValidationError("request body must be a JSON object")
 
     warnings: list[str] = []
-    config = _normalize_config(payload)
+    nested_config = payload.get("config")
+    if not isinstance(nested_config, dict):
+        nested_config = payload.get("options")
+    if isinstance(nested_config, dict):
+        # Top-level keys win over nested config values.
+        config_payload: dict[str, Any] = {**nested_config, **payload}
+        config = _normalize_config(config_payload)
+    else:
+        config = _normalize_config(payload)
 
     raw_nodes = _collect_node_documents(payload)
     nodes = _normalize_nodes(raw_nodes)
@@ -583,6 +591,11 @@ def _normalize_completed_batches(payload: dict[str, Any]) -> list[CompletedBatch
         "completed_batches",
         "finished_batches",
         "applied_batches",
+        "successful_batches",
+        "reported_batches",
+        "batch_reports",
+        "completed_writes",
+        "successful_writes",
         "completed",
         default=[],
     )
@@ -634,22 +647,112 @@ def _extract_writes(batch: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(op, dict):
                 writes.append(op)
 
+    # Flat success record: {"batch_id": ..., "stripe_id": ..., "shard_id": ...,
+    # "target_node": ...}. Only treat the batch itself as a write when it
+    # explicitly identifies a shard, otherwise a batch-id-only record would
+    # manufacture synthetic writes.
+    flat_shard = _first_present(batch, "shard_id", "shard", "shard_ref", "fragment_id")
+    if flat_shard is not None:
+        writes.append(batch)
+
+    # Batch-level identity acts as a default for operation/write entries that
+    # omit stripe or target node.
+    batch_stripe = _first_present(batch, "stripe_id", "stripe")
+    batch_node = _first_present(
+        batch,
+        "target_node",
+        "node_id",
+        "node",
+        "target",
+        "destination_node",
+        "destination",
+        "write_node",
+        "written_to",
+        "host",
+        "hostname",
+    )
+
     normalized: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
     for item in writes:
         if isinstance(item, str):
-            normalized.append({"shard_id": item})
+            shard_value, node_value = _parse_write_string(item)
+            entry = {
+                "stripe_id": None,
+                "shard_id": shard_value,
+                "node_id": node_value,
+                "size": None,
+            }
         elif isinstance(item, dict):
             stripe_id = pick(item, "stripe_id", "stripe", default=None)
-            shard_id = pick(item, "shard_id", "id", default=None)
-            node = pick(item, "target_node", "node_id", "node", "target", default=None)
-            if shard_id is None and node is None:
-                continue
-            normalized.append(
-                {
-                    "stripe_id": None if stripe_id is None else str(stripe_id),
-                    "shard_id": None if shard_id is None else str(shard_id),
-                    "node_id": None if node is None else str(node),
-                    "size": optional_number(pick(item, "size", "shard_size", default=None), "write.size"),
-                }
+            shard_id = pick(
+                item, "shard_id", "shard", "shard_ref", "fragment_id", "id", default=None
             )
+            node = pick(
+                item,
+                "target_node",
+                "node_id",
+                "node",
+                "target",
+                "destination_node",
+                "destination",
+                "write_node",
+                "written_to",
+                "host",
+                "hostname",
+                default=None,
+            )
+            size = optional_number(
+                pick(item, "size", "shard_size", "fragment_size", default=None),
+                "write.size",
+            )
+            entry = {
+                "stripe_id": None if stripe_id is None else str(stripe_id),
+                "shard_id": None if shard_id is None else str(shard_id),
+                "node_id": None if node is None else str(node),
+                "size": size,
+            }
+        else:
+            continue
+
+        if entry["stripe_id"] is None and batch_stripe is not None:
+            entry["stripe_id"] = str(batch_stripe)
+        if entry["node_id"] is None and batch_node is not None:
+            entry["node_id"] = str(batch_node)
+
+        if entry["shard_id"] is None and entry["node_id"] is None:
+            continue
+
+        identity = (
+            entry["stripe_id"] or "",
+            entry["shard_id"] or "",
+            entry["node_id"] or "",
+        )
+        # De-duplicate the same write surfaced through several alias keys
+        # (e.g. both "writes" and "operations") inside one batch record.
+        if identity in seen:
+            continue
+        seen.add(identity)
+        normalized.append(entry)
     return normalized
+
+
+def _parse_write_string(value: str) -> tuple[str, str | None]:
+    text = value.strip()
+    if "@" in text:
+        shard_id, node_id = text.split("@", 1)
+        return shard_id.strip(), node_id.strip() or None
+    # "shard_id:node_id", but do not parse a leading-digit value or other
+    # colon forms; mirrors existing-shard parsing.
+    if ":" in text and not text[0].isdigit():
+        left, right = text.split(":", 1)
+        if left and right:
+            return left.strip(), right.strip() or None
+    return text, None
+
+
+def _first_present(d: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in d and d[key] is not None:
+            return d[key]
+    return None

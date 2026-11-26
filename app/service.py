@@ -28,8 +28,9 @@ class PlanService:
             for batch in plan.get("batches", []):
                 batch["id"] = batch["batch_id"]
 
-            if plan["feasible"]:
-                self._initialize_runtime(plan, request)
+            # Always attach the same pool/capacity basis the scheduler used so
+            # plan detail stays consistent with /api/schedule and blockers.
+            self._initialize_runtime(plan, request)
 
             self._plans[plan_id] = plan
             self._requests[plan_id] = request
@@ -39,32 +40,40 @@ class PlanService:
         from .scheduler import initialize_state
 
         pool, capacity, _sequence, _warnings = initialize_state(request)
-        plan["node_state"] = {
-            node_id: {
-                "available_capacity": _round(capacity.get(node_id, node.available_capacity)),
-                "initial_available_capacity": _round(node.available_capacity),
+
+        def _node_entry(node_id: str, declared: Any | None) -> dict[str, Any]:
+            initial = (
+                declared.available_capacity
+                if declared is not None
+                else capacity.get(node_id, 0.0)
+            )
+            return {
+                "available_capacity": _round(capacity.get(node_id, initial)),
+                "initial_available_capacity": _round(initial),
                 "planned_capacity": 0,
                 "reserved_capacity": 0,
                 "committed_capacity": 0,
                 "active_lease_capacity": 0,
-                "allocatable_capacity": _round(capacity.get(node_id, node.available_capacity)),
-                "inbound_bandwidth": node.inbound_bandwidth,
-                "outbound_bandwidth": node.outbound_bandwidth,
+                "allocatable_capacity": _round(capacity.get(node_id, initial)),
+                "inbound_bandwidth": getattr(declared, "inbound_bandwidth", None),
+                "outbound_bandwidth": getattr(declared, "outbound_bandwidth", None),
             }
+
+        node_state: dict[str, dict[str, Any]] = {
+            node_id: _node_entry(node_id, node)
             for node_id, node in sorted(request.nodes.items())
         }
+        # Completed writes may reference nodes omitted from the resources list;
+        # surface their (possibly negative after deduction) ledger capacity too.
+        for node_id in sorted(capacity.keys()):
+            if node_id not in node_state:
+                node_state[node_id] = _node_entry(node_id, None)
+        plan["node_state"] = node_state
         for batch in plan.get("batches", []):
             for op in batch.get("operations", []):
                 state = plan["node_state"].setdefault(
                     op["target_node"],
-                    {
-                        "available_capacity": 0,
-                        "initial_available_capacity": 0,
-                        "planned_capacity": 0,
-                        "reserved_capacity": 0,
-                        "committed_capacity": 0,
-                        "active_lease_capacity": 0,
-                    },
+                    _node_entry(op["target_node"], request.nodes.get(op["target_node"])),
                 )
                 size = float(op["size"])
                 state["planned_capacity"] = _round(float(state.get("planned_capacity", 0)) + size)
@@ -84,7 +93,10 @@ class PlanService:
             "shard_writes": {},
             "attempts": {},
         }
-        plan["status"] = "ready"
+        if plan.get("feasible"):
+            plan["status"] = "ready"
+        else:
+            plan["status"] = plan.get("status") or "infeasible"
         self._refresh_node_active_usage(plan)
 
     async def get_plan(self, plan_id: str) -> dict[str, Any]:
